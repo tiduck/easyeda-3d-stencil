@@ -1,7 +1,7 @@
 // 打印姿态：钢网片平贴热床，围框朝上长，不用支撑。
 // 贴床的光面是刮锡膏那面，用的时候整个翻过来扣在板上，
 // 所以顶层要左右镜像；底层不用，Gerber 底层本来就是从顶面透视看的
-import type { Bounds, Paths } from './geom';
+import type { Bounds, Path, Paths } from './geom';
 import type { Strip } from './strips';
 import { bounds, circle, clean, difference, intersection, islands, mirrorX, offset, pathArea, rect, SCALE, toUnits, translate, union } from './geom';
 import { mergeFineRows } from './strips';
@@ -46,6 +46,11 @@ export interface StencilParams {
 	sheetBottom: number;
 	// 另一面已经贴了件，凹槽底要挖空
 	secondSide: boolean;
+	// 不开孔的焊盘，id 是锡膏开孔质心的 µm 坐标
+	excluded: string[];
+	// 单独缩放的焊盘：id → 方向和缩放量（mm，正数加大负数缩小），图上点选设置。
+	// X/Y 是板子坐标系的绝对方向，不跟随焊盘自身的旋转
+	padScales: Record<string, { axis: 'all' | 'x' | 'y'; delta: number }>;
 }
 
 export const DEFAULT_PARAMS: StencilParams = {
@@ -73,6 +78,8 @@ export const DEFAULT_PARAMS: StencilParams = {
 	sheetLeft: 0,
 	sheetBottom: 0,
 	secondSide: false,
+	excluded: [],
+	padScales: {},
 };
 
 export interface StencilRegion {
@@ -94,6 +101,11 @@ export interface StencilModel {
 	plate: Paths;
 	frame: Paths;
 	apertures: Paths;
+	// 每个开孔岛对应的焊盘 id（跟 islands(apertures) 顺序一致），图上点选排除用
+	apertureIds: string[];
+	// 每个锡膏焊盘的中心（钢网坐标系）和 id，含被排除的，3D 视图点选用
+	padIds: string[];
+	padCenters: Array<{ x: number; y: number }>;
 	webFix: WebFix;
 	// 可以合并成条的整排脚；mergeRows 打开时就是已经合并的
 	strips: Strip[];
@@ -108,7 +120,32 @@ const MIN_APERTURE_AREA = 0.002;
 export function buildStencil(board: Paths, paste: Paths, params: StencilParams): StencilModel {
 	const mirrored = params.side === 'top';
 	let boardPaths = union(board);
-	let pastePaths = paste;
+	// 每个锡膏焊盘按质心编个稳定 id：同一块板不管改什么参数 id 都不变，排除列表才记得住。
+	// 排除的直接从源头丢掉，后面的合并、保筋都按剩下的孔算
+	const pads = paste.map((path) => {
+		const c = pathCentroid(path);
+		return { path, x: c.x, y: c.y, id: `${Math.round(c.x)}_${Math.round(c.y)}` };
+	});
+	const drop = new Set(params.excluded ?? []);
+	// 单独缩放的焊盘在并起来之前先调整：四边各 offset，X/Y 向只沿那一轴按中心拉伸。
+	// 这一步在跟板框求交之前，加大了也不会越过板边
+	const scales = params.padScales ?? {};
+	let pastePaths: Paths = [];
+	for (const pad of pads) {
+		if (drop.has(pad.id)) {
+			continue;
+		}
+		const scale = scales[pad.id];
+		if (!scale || !scale.delta) {
+			pastePaths.push(pad.path);
+		}
+		else if (scale.axis === 'all') {
+			pastePaths.push(...offset([pad.path], scale.delta, 'miter'));
+		}
+		else {
+			pastePaths.push(...stretchAxis([pad.path], scale.axis, scale.delta));
+		}
+	}
 	if (mirrored) {
 		boardPaths = mirrorX(boardPaths);
 		pastePaths = mirrorX(pastePaths);
@@ -125,6 +162,10 @@ export function buildStencil(board: Paths, paste: Paths, params: StencilParams):
 	const cavity = translate(cavityRaw, shift.x, shift.y);
 	const plate = translate(plateRaw, shift.x, shift.y);
 	const plateBounds = bounds(plate) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+
+	// 焊盘中心跟着镜像、居中挪到钢网坐标系，切割图和 3D 视图点选时按这个对
+	const padIds = pads.map(pad => pad.id);
+	const padCenters = pads.map(pad => ({ x: (mirrored ? -pad.x : pad.x) + shift.x, y: pad.y + shift.y }));
 
 	let apertures = union(translate(pastePaths, shift.x, shift.y));
 	if (params.compensation !== 0) {
@@ -170,7 +211,206 @@ export function buildStencil(board: Paths, paste: Paths, params: StencilParams):
 		regions.push({ paths: frame, height: params.thickness + frameHeight });
 	}
 
-	return { regions, board: boardPaths, cavity, plate, frame, apertures, webFix, strips: rows.strips, frameHeight, mirrored, shift, bounds: plateBounds };
+	// 开孔岛对回焊盘 id，图上点选排除用；对不上的（比如合并成条的）按自己质心编
+	const apertureIds = islands(apertures).map(({ outer }) => {
+		const c = pathCentroid(outer);
+		let best = -1;
+		let bestD = (1.5 * SCALE) ** 2;
+		for (let i = 0; i < padCenters.length; i++) {
+			const d = (padCenters[i].x - c.x) ** 2 + (padCenters[i].y - c.y) ** 2;
+			if (d < bestD) {
+				bestD = d;
+				best = i;
+			}
+		}
+		return best < 0 ? `${Math.round(c.x)}_${Math.round(c.y)}` : padIds[best];
+	});
+
+	return { regions, board: boardPaths, cavity, plate, frame, apertures, apertureIds, padIds, padCenters, webFix, strips: rows.strips, frameHeight, mirrored, shift, bounds: plateBounds };
+}
+
+// 焊盘的稳定 id：锡膏多边形质心取整到 µm，板子不变它就不变，跟钢网参数无关
+export function padId(path: Path): string {
+	const c = pathCentroid(path);
+	return `${Math.round(c.x)}_${Math.round(c.y)}`;
+}
+
+// 多边形质心；退化成线或点时面积没意义，退回包围盒中心
+function pathCentroid(path: Path): { x: number; y: number } {
+	let twice = 0;
+	let sx = 0;
+	let sy = 0;
+	for (let i = 0; i < path.length; i++) {
+		const p = path[i];
+		const q = path[(i + 1) % path.length];
+		const cross = p.X * q.Y - q.X * p.Y;
+		twice += cross;
+		sx += (p.X + q.X) * cross;
+		sy += (p.Y + q.Y) * cross;
+	}
+	if (Math.abs(twice) < 1e-6) {
+		let minX = Infinity;
+		let minY = Infinity;
+		let maxX = -Infinity;
+		let maxY = -Infinity;
+		for (const p of path) {
+			minX = Math.min(minX, p.X);
+			minY = Math.min(minY, p.Y);
+			maxX = Math.max(maxX, p.X);
+			maxY = Math.max(maxY, p.Y);
+		}
+		return { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+	}
+	return { x: sx / (3 * twice), y: sy / (3 * twice) };
+}
+
+// X/Y 向单独缩放：凸多边形按所选方向整体推边——四边形挑最接近方向的一对对边平移，
+// 其他凸形（圆角、腰圆、整圆）每条边按法线在方向上的分量加权平移，弧面跟着比例走不出尖角。
+// 形状和旋转角都不变，斜焊盘不会被拉歪；凹多边形退回按外接盒中心拉伸；缩没了就丢弃
+function stretchAxis(paths: Paths, axis: 'x' | 'y', deltaMm: number): Paths {
+	const delta = deltaMm * SCALE;
+	const out: Paths = [];
+	for (const path of paths) {
+		const shifted = shiftEdges(path, axis, delta);
+		if (shifted) {
+			if (shifted.length) {
+				out.push(shifted);
+			}
+			continue;
+		}
+		const box = bounds([path])!;
+		const size = axis === 'x' ? box.maxX - box.minX : box.maxY - box.minY;
+		const grown = size + deltaMm * 2 * SCALE;
+		if (size <= 0 || grown <= 0) {
+			continue;
+		}
+		const k = grown / size;
+		if (axis === 'x') {
+			const c = (box.minX + box.maxX) / 2;
+			out.push(path.map(p => ({ X: Math.round(c + (p.X - c) * k), Y: p.Y })));
+		}
+		else {
+			const c = (box.minY + box.maxY) / 2;
+			out.push(path.map(p => ({ X: p.X, Y: Math.round(c + (p.Y - c) * k) })));
+		}
+	}
+	return out;
+}
+
+// 去掉重复点和共线点（矩形焊盘可能带中点），不是凸形返回空
+function simplifyConvex(path: Path): Path | undefined {
+	const pts: Path = [];
+	for (const p of path) {
+		const last = pts[pts.length - 1];
+		if (!last || last.X !== p.X || last.Y !== p.Y) {
+			pts.push(p);
+		}
+	}
+	while (pts.length >= 2 && pts[0].X === pts[pts.length - 1].X && pts[0].Y === pts[pts.length - 1].Y) {
+		pts.pop();
+	}
+	const n = pts.length;
+	if (n < 3) {
+		return undefined;
+	}
+	// 整数坐标下叉积为零就是严格共线，弧的弦转角不为零会保留
+	const merged: Path = [];
+	for (let i = 0; i < n; i++) {
+		const a = pts[(i + n - 1) % n];
+		const b = pts[i];
+		const c = pts[(i + 1) % n];
+		const cross = (b.X - a.X) * (c.Y - b.Y) - (b.Y - a.Y) * (c.X - b.X);
+		if (!merged.length || cross !== 0) {
+			merged.push(b);
+		}
+	}
+	return merged.length >= 3 ? merged : undefined;
+}
+
+// 凸多边形沿指定方向整体推边，每条边沿自己的法线平移，顶点按相邻边线的交点重算，
+// 旋转角不变。返回 undefined 表示推不了（凹的/退化，调用方退回拉伸），空数组 = 缩没了
+function shiftEdges(path: Path, axis: 'x' | 'y', delta: number): Path | undefined {
+	const base = simplifyConvex(path);
+	if (!base) {
+		return undefined;
+	}
+	const ccw = pathArea(base) > 0 ? base : [...base].reverse();
+	const n = ccw.length;
+	for (let i = 0; i < n; i++) {
+		const a = ccw[(i + n - 1) % n];
+		const b = ccw[i];
+		const c = ccw[(i + 1) % n];
+		if ((b.X - a.X) * (c.Y - b.Y) - (b.Y - a.Y) * (c.X - b.X) <= 0) {
+			return undefined;
+		}
+	}
+	const ax = axis === 'x' ? 1 : 0;
+	const edges = ccw.map((p, i) => {
+		const q = ccw[(i + 1) % n];
+		const dx = q.X - p.X;
+		const dy = q.Y - p.Y;
+		const len = Math.hypot(dx, dy);
+		return { p, nx: dy / len, ny: -dx / len };
+	});
+	// 选一对正对所选方向的边：先找每条边法线最相反的那条凑成对，
+	// 挑方向最正对的一对；正好 45° 分不出时定死 X 向管窄的一对、Y 向管宽的一对
+	const opp: number[] = Array.from({ length: n }, () => -1);
+	for (let i = 0; i < n; i++) {
+		let best = -0.9;
+		for (let j = 0; j < n; j++) {
+			const dot = edges[i].nx * edges[j].nx + edges[i].ny * edges[j].ny;
+			if (dot < best) {
+				best = dot;
+				opp[i] = j;
+			}
+		}
+	}
+	const pairs: Array<[number, number]> = [];
+	for (let i = 0; i < n; i++) {
+		if (opp[i] > i && opp[opp[i]] === i) {
+			pairs.push([i, opp[i]]);
+		}
+	}
+	if (!pairs.length) {
+		return undefined;
+	}
+	const sepOf = (pair: [number, number]): number => Math.abs(edges[pair[0]].nx * (edges[pair[1]].p.X - edges[pair[0]].p.X) + edges[pair[0]].ny * (edges[pair[1]].p.Y - edges[pair[0]].p.Y));
+	const scoreOf = (pair: [number, number]): number => Math.abs(edges[pair[0]].nx * ax + edges[pair[0]].ny * (1 - ax));
+	let first = pairs[0];
+	for (const pair of pairs) {
+		if (scoreOf(pair) > scoreOf(first) + 1e-6) {
+			first = pair;
+		}
+	}
+	const tied = pairs.filter(pair => Math.abs(scoreOf(pair) - scoreOf(first)) <= 1e-6);
+	if (tied.length > 1) {
+		tied.sort((a, b) => sepOf(a) - sepOf(b));
+		first = axis === 'x' ? tied[0] : tied[tied.length - 1];
+	}
+	if (sepOf(first) + 2 * delta < 1) {
+		return [];
+	}
+	// 所有边只向外推：按跟选中方向的贴合度加权（垂直的边不动），
+	// 四边形退化时正好等价于只推那一对对边
+	const px = edges[first[0]].nx;
+	const py = edges[first[0]].ny;
+	const shifts: number[] = edges.map(e => Math.round(delta * Math.abs(e.nx * px + e.ny * py)));
+	const lines = edges.map((e, i) => ({ nx: e.nx, ny: e.ny, c: e.nx * e.p.X + e.ny * e.p.Y + shifts[i] }));
+	const result: Path = [];
+	for (let i = 0; i < n; i++) {
+		const a = lines[(i + n - 1) % n];
+		const b = lines[i];
+		const det = a.nx * b.ny - a.ny * b.nx;
+		if (Math.abs(det) < 1e-9) {
+			return undefined;
+		}
+		result.push({ X: Math.round((a.c * b.ny - b.c * a.ny) / det), Y: Math.round((a.nx * b.c - b.nx * a.c) / det) });
+	}
+	// 塌缩检查用 µm²（pathArea 是 mm²，小于 0.01mm² 才算缩没了）
+	if (pathArea(result) * SCALE * SCALE <= 100) {
+		return [];
+	}
+	return pathArea(path) > 0 ? result : result.reverse();
 }
 
 // 相邻两个孔之间的筋窄于 minWeb 时，把筋两侧的孔各削掉一半差值，让筋刚好够一条线宽。

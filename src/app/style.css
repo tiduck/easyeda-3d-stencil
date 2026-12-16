@@ -409,6 +409,60 @@ button.link:hover:not(:disabled) {
 	background: var(--muted);
 }
 
+.exclude {
+	margin: 8px 0 0;
+	padding: 0;
+	list-style: none;
+	max-height: 180px;
+	overflow-y: auto;
+	scrollbar-width: thin;
+	scrollbar-color: var(--line) transparent;
+}
+
+.exclude li {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 4px 8px;
+	margin-top: 4px;
+	padding: 2px 0 2px 10px;
+	border-left: 2px solid #8a94a6;
+	font-size: 12px;
+	color: #c5cbd6;
+}
+
+.exclude li > span:first-child {
+	flex: 1 1 auto;
+	white-space: nowrap;
+}
+
+.exclude li .segmented button {
+	padding: 2px 6px;
+}
+
+.exclude li button {
+	padding: 0 6px;
+	border: 0;
+	background: none;
+	color: var(--muted);
+	font-size: 14px;
+	line-height: 1.2;
+}
+
+.exclude li button:hover {
+	background: none;
+	color: var(--text);
+}
+
+.exclude li .num {
+	width: 76px;
+}
+
+.exclude li .num input {
+	padding: 2px 4px 2px 8px;
+}
+
 .checks li.ok::before {
 	background: var(--ok);
 }
@@ -482,7 +536,7 @@ button.link:hover:not(:disabled) {
 	inset: 0;
 	padding: 88px 24px 84px;
 	background: var(--bg);
-	cursor: default;
+	cursor: grab;
 	touch-action: none;
 }
 
@@ -499,6 +553,18 @@ button.link:hover:not(:disabled) {
 	width: 100%;
 	height: 100%;
 	user-select: none;
+}
+
+.cut-view svg .hit {
+	cursor: pointer;
+}
+
+.cut-view svg .hit:hover {
+	fill: rgba(229, 72, 77, 0.25);
+}
+
+.cut-view svg .ghost:hover {
+	fill: rgba(138, 148, 166, 0.3);
 }
 
 .cut-legend {
@@ -525,58 +591,6 @@ button.link:hover:not(:disabled) {
 .cut-legend i.red {
 	margin-left: 8px;
 	color: #ff5d5d;
-}
-
-.cut-legend i.gray {
-	margin-left: 8px;
-	color: var(--muted);
-	border-top-style: dashed;
-}
-
-.marquee {
-	position: absolute;
-	border: 1px solid var(--accent);
-	background: rgba(76, 157, 255, 0.12);
-	pointer-events: none;
-}
-
-.pad-panel {
-	position: absolute;
-	right: 12px;
-	/* 窄窗口里会和左下角的统计条撞上，抬到它上面 */
-	bottom: 76px;
-	display: flex;
-	flex-direction: column;
-	gap: 8px;
-	width: 220px;
-	padding: 10px 12px;
-	background: rgba(26, 30, 37, 0.94);
-	backdrop-filter: blur(6px);
-	border: 1px solid var(--line);
-	border-radius: 8px;
-	cursor: default;
-}
-
-.pad-panel header {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-}
-
-.pad-panel header button {
-	padding: 0 6px;
-	font-size: 16px;
-	line-height: 1;
-}
-
-.pad-panel input[type='range'] {
-	width: 100%;
-	margin: 0;
-	accent-color: var(--accent);
-}
-
-.pad-panel .link {
-	align-self: flex-start;
 }
 
 .cut-legend em {

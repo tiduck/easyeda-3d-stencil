@@ -42,7 +42,7 @@ Not on EasyEDA? The [web version](https://shanquea.github.io/easyeda-3d-stencil/
 - Jig: a printable base for a frameless stencil from a fab such as JLCPCB. The board sits flush in a pocket shaped like the outline, and a shallow pocket on top takes the stencil sheet so the apertures land on the pads. Three ways to place the sheet: centred (it tells you the margins to check with a ruler), measured (enter the left and bottom margins from your actual sheet), or by eye (2mm of slack, then tape it). "Other side populated" opens the pocket floor for the second side
 - Merge fine-pitch rows: when the nozzle cannot print each aperture, a whole row of pins becomes one narrow slot with less paste (60% by default). Reflow pulls the paste back onto the pads; drag-solder any bridges. Meant for leaded packages like SOIC and QFP, use with care on QFN
 - Assembled preview of the stencil sitting on the board
-- Top side mirrored automatically, STL / 3MF export
+- Top side mirrored automatically, STL / 3MF / STEP export (coplanar triangles merged into planar faces; opens directly in SolidWorks, Fusion, FreeCAD etc.)
 
 | Full | Corners | None |
 | :---: | :---: | :---: |

@@ -142,6 +142,20 @@
 					</details>
 				</details>
 
+				<details class="group" data-group="scale" data-when="method=print,laser">
+					<summary data-i18n="scale"></summary>
+					<p class="muted" data-i18n="scale.pickHint"></p>
+					<ul id="scale-list" class="exclude"></ul>
+					<button id="scale-clear" class="link" type="button" hidden data-i18n="scale.clear"></button>
+				</details>
+
+				<details class="group" data-group="exclude" data-when="method=print,laser">
+					<summary data-i18n="exclude"></summary>
+					<p class="muted" data-i18n="exclude.hint"></p>
+					<ul id="exclude-list" class="exclude"></ul>
+					<button id="exclude-clear" class="link" type="button" hidden data-i18n="exclude.clear"></button>
+				</details>
+
 				<details class="group" data-group="sheet" data-when="method=jig" open>
 					<summary data-i18n="sheet"></summary>
 					<div class="field">
@@ -216,25 +230,15 @@
 			<canvas id="overlay"></canvas>
 			<div id="cut-view" class="cut-view" hidden>
 				<svg id="cut-svg" xmlns="http://www.w3.org/2000/svg"></svg>
-				<p class="cut-legend"><i class="blue"></i><span data-i18n="cut.outline"></span><i class="red"></i><span data-i18n="cut.apertures"></span><i class="gray"></i><span data-i18n="cut.edited"></span><em data-i18n="cut.hint"></em></p>
-				<div id="marquee" class="marquee" hidden></div>
-				<div id="pad-panel" class="pad-panel" hidden>
-					<header><b id="pad-title"></b><button id="pad-close" class="ghost" type="button" aria-label="×">×</button></header>
-					<label class="check"><input id="pad-off" type="checkbox" /><span data-i18n="pad.off"></span></label>
-					<div class="field">
-						<label data-i18n="pad.scale" data-i18n-title="pad.scale.tip"></label>
-						<span class="num"><input id="pad-scale" type="number" min="30" max="100" step="5" /><i>%</i></span>
-					</div>
-					<input id="pad-range" type="range" min="30" max="100" step="5" />
-					<button id="pad-reset" class="link" type="button" data-i18n="pad.reset"></button>
-				</div>
+				<p class="cut-legend"><i class="blue"></i><span data-i18n="cut.outline"></span><i class="red"></i><span data-i18n="cut.apertures"></span><em data-i18n="cut.hint"></em></p>
 			</div>
 			<div class="toolbar">
 				<div class="segmented" id="view-mode">
 					<button type="button" data-value="print" data-when="method=print,jig" data-i18n="view.print"></button>
-					<button id="view-cut" type="button" data-value="cut" data-when="method=print,laser"></button>
+					<button type="button" data-value="cut" data-when="method=laser" data-i18n="view.cut"></button>
 					<button type="button" data-value="assembled" data-i18n="view.assembled"></button>
 				</div>
+				<button id="pick-mode" class="chip" type="button" data-when="method=print,laser" data-i18n-title="pick.tip"></button>
 				<button id="view-issues" class="chip on" type="button" data-i18n="view.issues"></button>
 				<button id="view-top" class="chip" type="button" data-i18n="view.top" data-i18n-title="view.top.tip"></button>
 				<button id="view-reset" class="chip" type="button" data-i18n="view.reset"></button>

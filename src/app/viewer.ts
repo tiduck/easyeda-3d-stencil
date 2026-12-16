@@ -263,6 +263,39 @@ export class Viewer {
 		this.invalidate();
 	}
 
+	// 屏幕点反投影到 z 高度的水平面，3D 视图里点选开孔用
+	pick(clientX: number, clientY: number, z: number): [number, number] | undefined {
+		const canvas = this.canvas;
+		const w = canvas.clientWidth;
+		const h = canvas.clientHeight;
+		if (!w || !h) {
+			return undefined;
+		}
+		const eye = [
+			this.target[0] + this.distance * Math.cos(this.pitch) * Math.cos(this.yaw),
+			this.target[1] + this.distance * Math.cos(this.pitch) * Math.sin(this.yaw),
+			this.target[2] + this.distance * Math.sin(this.pitch),
+		];
+		const forward = normalize([this.target[0] - eye[0], this.target[1] - eye[1], this.target[2] - eye[2]]);
+		const right = normalize(cross(forward, [0, 0, 1]));
+		const up = cross(right, forward);
+		const rect = canvas.getBoundingClientRect();
+		const ndcX = (2 * (clientX - rect.left)) / w - 1;
+		const ndcY = 1 - (2 * (clientY - rect.top)) / h;
+		const tan = Math.tan(0.3);
+		const kx = ndcX * tan * (w / h);
+		const ky = ndcY * tan;
+		const dir = normalize([forward[0] + right[0] * kx + up[0] * ky, forward[1] + right[1] * kx + up[1] * ky, forward[2] + right[2] * kx + up[2] * ky]);
+		if (Math.abs(dir[2]) < 1e-9) {
+			return undefined;
+		}
+		const t = (z - eye[2]) / dir[2];
+		if (t <= 0) {
+			return undefined;
+		}
+		return [eye[0] + dir[0] * t, eye[1] + dir[1] * t];
+	}
+
 	private buildGrid(span: number): void {
 		const gl = this.gl;
 		if (this.grid) {

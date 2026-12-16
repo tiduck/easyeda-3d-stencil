@@ -6,6 +6,10 @@ import { bounds, toMm } from './geom';
 export interface CutSheet {
 	outline: Paths;
 	apertures: Paths;
+	// 每个开孔岛（外轮廓+内孔）和它的焊盘 id，切割图里点选排除用
+	islands: Array<{ paths: Paths; id: string }>;
+	// 每个焊盘中心（切割图坐标）和 id，被排除的画成虚线框
+	pads: Array<{ x: number; y: number; id: string }>;
 }
 
 function layers(sheet: CutSheet): Array<{ name: string; paths: Paths; svg: string; dxf: number }> {

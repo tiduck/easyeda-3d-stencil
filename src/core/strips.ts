@@ -157,9 +157,26 @@ function neighbours(a: Pad, b: Pad, minPitch: number): boolean {
 }
 
 function toStrip(row: Pad[], minOpening: number, ratio: number): { path: Path; strip: Strip } {
-	const { ax, ay } = row[0];
-	const bx = -ay;
-	const by = ax;
+	// 条的方向按整排焊盘的中心重新拟合，不拿第一颗焊盘的长轴：
+	// 圆弧离散的量化会把单颗焊盘的轴向带歪一两度，长条就跟着歪
+	// （QFP 左右两列的竖条歪、上下横条正就是这个原因）。一整排中心连成的线才是真正的排向
+	const mx = row.reduce((sum, p) => sum + p.x, 0) / row.length;
+	const my = row.reduce((sum, p) => sum + p.y, 0) / row.length;
+	let sxx = 0;
+	let syy = 0;
+	let sxy = 0;
+	for (const p of row) {
+		const dx = p.x - mx;
+		const dy = p.y - my;
+		sxx += dx * dx;
+		syy += dy * dy;
+		sxy += dx * dy;
+	}
+	const angle = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+	const bx = Math.cos(angle);
+	const by = Math.sin(angle);
+	const ax = -by;
+	const ay = bx;
 	const vs = row.map(p => p.x * bx + p.y * by).sort((a, b) => a - b);
 	const u = row.reduce((sum, p) => sum + p.x * ax + p.y * ay, 0) / row.length;
 	const v = (vs[0] + vs[vs.length - 1]) / 2;
