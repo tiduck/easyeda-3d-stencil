@@ -1,8 +1,8 @@
+import type { Path, Paths } from '../src/core';
 import { describe, expect, it } from 'vitest';
 import {
 	analyze,
 	applyNozzle,
-	applyPadEdits,
 	area,
 	bounds,
 	buildMesh,
@@ -28,11 +28,7 @@ import {
 	parseGerber,
 	pathArea,
 	pickLayers,
-	pickPad,
 	rect,
-	setPadEdit,
-	setPadEdits,
-	splitPads,
 	to3mf,
 	toDxf,
 	toStl,
@@ -444,66 +440,185 @@ describe('fine-pitch strips', () => {
 		const wide = Array.from({ length: 8 }, (_, i) => rect(i * 800, 0, 400, 1300));
 		expect(mergeFineRows(wide, 0.65, 0.3, 0.6, true).strips).toHaveLength(0);
 	});
+
+	it('aligns merged slots with the row of centers, not a single pad axis', () => {
+		// 每颗焊盘的轴向被带歪 2°（模拟圆弧离散的量化），但整排中心连成的线是水平的：
+		// 合出的条必须跟着中心线走，之前拿第一颗焊盘的长轴当方向，竖条会跟着歪
+		const tilt = (2 * Math.PI) / 180;
+		const skewed: Paths = [];
+		for (let i = 0; i < 6; i++) {
+			const cx = i * 350;
+			skewed.push(rect(cx, 0, 150, 300).map((p) => {
+				const dx = p.X - cx;
+				const dy = p.Y;
+				return { X: cx + Math.round(dx * Math.cos(tilt) - dy * Math.sin(tilt)), Y: Math.round(dx * Math.sin(tilt) + dy * Math.cos(tilt)) };
+			}));
+		}
+		const { apertures, strips } = mergeFineRows(skewed, 0.4, 0.3, 0.6, true);
+		expect(strips).toHaveLength(1);
+		const box = bounds(apertures)!;
+		// 条要水平：高度就是条宽 ~0.35mm；歪 2° 会长到 ~0.41mm
+		expect(box.maxY - box.minY).toBeLessThan(380);
+		expect(box.maxX - box.minX).toBeGreaterThan(1800);
+	});
 });
 
 function islandsCount(paths: ReturnType<typeof rect>[]): number {
 	return paths.filter(p => pathArea(p) > 0).length;
 }
 
-describe('manual pad edits', () => {
-	const data = loadBoard(demoGerbers());
-	const pads = splitPads(data.paste.top);
+describe('aperture scale & exclude', () => {
+	// 三块焊盘：左 2×1，右 2×1，下面 4×2
+	const pads = [rect(-8000, 6000, 2000, 1000), rect(8000, 6000, 2000, 1000), rect(0, -6000, 4000, 2000)];
+	const boardOutline = [rect(0, 0, 40000, 30000)];
+	const base = { ...DEFAULT_PARAMS, side: 'bottom' as const, frameMode: 'none' as const };
 
-	it('anchors every pad inside itself', () => {
-		expect(pads.length).toBe(data.paste.top.length);
-		for (const [i, pad] of pads.entries()) {
-			expect(pickPad(pads, pad.anchor.x, pad.anchor.y)).toBe(i);
+	it('excludes pads by their stable id', () => {
+		const plain = buildStencil(boardOutline, pads, base);
+		expect(plain.padIds).toHaveLength(3);
+		expect(islandsCount(plain.apertures)).toBe(3);
+		const model = buildStencil(boardOutline, pads, { ...base, excluded: [plain.padIds[2]] });
+		expect(islandsCount(model.apertures)).toBe(2);
+		// 剩下的都在上面一排，下面那块大的没了
+		for (const p of model.apertures) {
+			expect(bounds([p])!.minY).toBeGreaterThan(0);
 		}
-		// L 形焊盘重心在外面，锚点也要落在里面
-		const l = [[{ X: 0, Y: 0 }, { X: 3000, Y: 0 }, { X: 3000, Y: 500 }, { X: 500, Y: 500 }, { X: 500, Y: 3000 }, { X: 0, Y: 3000 }]];
-		const [pad] = splitPads(l);
-		expect(pickPad([pad], pad.anchor.x, pad.anchor.y)).toBe(0);
 	});
 
-	it('picks the nearest pad within reach', () => {
-		const two = splitPads([rect(0, 0, 1000, 1000), rect(5000, 0, 1000, 1000)]);
-		const left = pickPad(two, 0, 0);
-		const right = pickPad(two, 5000, 0);
-		expect(left).not.toBe(right);
-		expect(pickPad(two, 800, 0)).toBe(-1);
-		expect(pickPad(two, 800, 0, 400)).toBe(left);
-		expect(pickPad(two, 4300, 0, 400)).toBe(right);
-		expect(pickPad(two, 2500, 0, 400)).toBe(-1);
+	it('grows single pads on all sides by id', () => {
+		const plain = buildStencil(boardOutline, pads, base);
+		const id = plain.padIds[0];
+		const model = buildStencil(boardOutline, pads, { ...base, padScales: { [id]: { axis: 'all', delta: 0.1 } } });
+		const box = model.apertures.map(p => bounds([p])!).sort((a, b) => a.minX - b.minX);
+		// 第一个焊盘 2×1 每边加大 0.1 → 2.2×1.2，另外两个不动
+		expect(box[0].maxX - box[0].minX).toBe(2200);
+		expect(box[0].maxY - box[0].minY).toBe(1200);
+		expect(box[1].maxX - box[1].minX).toBe(4000);
+		expect(box[2].maxX - box[2].minX).toBe(2000);
 	});
 
-	it('removes or shrinks one aperture and survives other parameter changes', () => {
-		const base = generateStencil(data, DEFAULT_PARAMS);
-		let edits = setPadEdit([], pads, 0, 0);
-		const off = generateStencil(data, DEFAULT_PARAMS, edits);
-		expect(off.analysis.apertureCount).toBe(base.analysis.apertureCount - 1);
-		expect(off.edited).toEqual({ off: 1, scaled: 0 });
+	it('stretches single pads along one axis only', () => {
+		const plain = buildStencil(boardOutline, pads, base);
+		const model = buildStencil(boardOutline, pads, { ...base, padScales: { [plain.padIds[0]]: { axis: 'x', delta: 0.1 }, [plain.padIds[2]]: { axis: 'y', delta: -0.5 } } });
+		const box = model.apertures.map(p => bounds([p])!).sort((a, b) => a.minX - b.minX);
+		// X 向只变宽不变高
+		expect(box[0].maxX - box[0].minX).toBe(2200);
+		expect(box[0].maxY - box[0].minY).toBe(1000);
+		// 4×2 的 Y 向缩 0.5 → 宽不变高 1
+		expect(box[1].maxX - box[1].minX).toBe(4000);
+		expect(box[1].maxY - box[1].minY).toBe(1000);
+	});
 
-		edits = setPadEdit(edits, pads, 0, 0.5);
-		expect(edits).toHaveLength(1);
-		const half = applyPadEdits(data.paste.top, edits);
-		expect(half.scaled).toBe(1);
-		const padArea = area(pads[0].paths);
-		expect(area(data.paste.top) - area(half.paste)).toBeCloseTo(padArea * 0.75, 3);
+	it('narrows a 45° rectangle without twisting it, X and Y each own one edge pair', () => {
+		// 2×1 的焊盘转 45° 放在 (10000, 5000)
+		const c = Math.SQRT1_2;
+		const rot = (x: number, y: number): { X: number; Y: number } => ({ X: Math.round((x * c - y * c) * 1000) + 10000, Y: Math.round((x * c + y * c) * 1000) + 5000 });
+		const diagonal = [rot(-1, -0.5), rot(1, -0.5), rot(1, 0.5), rot(-1, 0.5)];
+		const plain = buildStencil(boardOutline, [diagonal], base);
+		expect(islandsCount(plain.apertures)).toBe(1);
+		const lengthsOf = (path: typeof plain.apertures): number[] => {
+			expect(path).toHaveLength(1);
+			const hole = path[0];
+			expect(hole).toHaveLength(4);
+			const dir = (i: number): number => {
+				const a = hole[i];
+				const b = hole[(i + 1) % 4];
+				return Math.atan2(b.Y - a.Y, b.X - a.X);
+			};
+			const len = (i: number): number => {
+				const a = hole[i];
+				const b = hole[(i + 1) % 4];
+				return Math.hypot(b.X - a.X, b.Y - a.Y);
+			};
+			for (let i = 0; i < 4; i++) {
+				const j = (i + 2) % 4;
+				// 对边仍平行（CCW 环绕时对边方向相反，按模 π 比）且等长，没有扭成平行四边形
+				const diff = Math.abs(dir(i) - dir(j)) % Math.PI;
+				expect(Math.min(diff, Math.PI - diff)).toBeLessThan(0.01);
+				expect(Math.abs(len(i) - len(j))).toBeLessThan(4);
+			}
+			return [0, 1, 2, 3].map(len).map(v => Math.round(v / 100) * 100).sort((a, b) => a - b);
+		};
+		// X 向管窄的一对：1 → 0.8，长边 2 不变，面积 2 → 1.6
+		const byX = buildStencil(boardOutline, [diagonal], { ...base, padScales: { [plain.padIds[0]]: { axis: 'x', delta: -0.1 } } });
+		expect(lengthsOf(byX.apertures)).toEqual([800, 800, 2000, 2000]);
+		expect(pathArea(byX.apertures[0])).toBeCloseTo(1.6, 2);
+		// Y 向管宽的一对：2 → 1.8，窄边 1 不变，跟 X 向不是同一边
+		const byY = buildStencil(boardOutline, [diagonal], { ...base, padScales: { [plain.padIds[0]]: { axis: 'y', delta: -0.1 } } });
+		expect(lengthsOf(byY.apertures)).toEqual([1000, 1000, 1800, 1800]);
+		expect(pathArea(byY.apertures[0])).toBeCloseTo(1.8, 2);
+	});
 
-		for (const params of [{ ...DEFAULT_PARAMS, nozzle: 0.2, compensation: -0.03 }, { ...DEFAULT_PARAMS, method: 'laser' as const }]) {
-			const again = generateStencil(data, params, edits);
-			expect(again.edited).toEqual({ off: 0, scaled: 1 });
-			expect(inspectMesh(again.mesh).badEdges).toBe(0);
+	it('widens a rotated chamfered rectangle without twisting it', () => {
+		// 2×1 切角矩形（8 个顶点，像圆角焊盘）转 30°，之前会拉歪
+		const angle = Math.PI / 6;
+		const cos = Math.cos(angle);
+		const sin = Math.sin(angle);
+		const shape: Path = [];
+		for (const [x, y] of [[-0.85, -0.5], [0.85, -0.5], [1, -0.35], [1, 0.35], [0.85, 0.5], [-0.85, 0.5], [-1, 0.35], [-1, -0.35]] as const) {
+			shape.push({ X: Math.round((x * cos - y * sin) * 1000) + 10000, Y: Math.round((x * sin + y * cos) * 1000) + 5000 });
 		}
+		const plain = buildStencil(boardOutline, [shape], base);
+		expect(plain.apertures[0].length).toBe(8);
+		const dirsOf = (path: Path): number[] => path.map((a, i) => {
+			const b = path[(i + 1) % path.length];
+			return Math.atan2(b.Y - a.Y, b.X - a.X);
+		});
+		const before = dirsOf(plain.apertures[0]);
+		const byX = buildStencil(boardOutline, [shape], { ...base, padScales: { [plain.padIds[0]]: { axis: 'x', delta: 0.1 } } });
+		const hole = byX.apertures[0];
+		expect(hole).toHaveLength(8);
+		// 每条边方向都跟原来一致（模 π），没有扭成别的角度
+		dirsOf(hole).forEach((dir) => {
+			const best = Math.min(...before.map((d) => {
+				const diff = Math.abs(dir - d) % Math.PI;
+				return Math.min(diff, Math.PI - diff);
+			}));
+			expect(best).toBeLessThan(0.02);
+		});
+		// X 向横向长得比 Y 向多，纵向则是 Y 向长得更多
+		const boxX = bounds(byX.apertures)!;
+		const byY = buildStencil(boardOutline, [shape], { ...base, padScales: { [plain.padIds[0]]: { axis: 'y', delta: 0.1 } } });
+		const boxY = bounds(byY.apertures)!;
+		expect(boxX.maxX - boxX.minX).toBeGreaterThan(boxY.maxX - boxY.minX);
+		expect(boxY.maxY - boxY.minY).toBeGreaterThan(boxX.maxY - boxX.minY);
+	});
 
-		expect(setPadEdit(edits, pads, 0, 1)).toEqual([]);
+	it('keeps small non-rectangular apertures when scaling in X or Y', () => {
+		// 0.6×0.4 切角矩形转 45°，面积不到 1mm²，之前塌缩判断用错单位会把它直接删掉
+		const c = Math.SQRT1_2;
+		const rot = (x: number, y: number): { X: number; Y: number } => ({ X: Math.round((x * c - y * c) * 1000) + 10000, Y: Math.round((x * c + y * c) * 1000) + 5000 });
+		const small: Path = [];
+		for (const [x, y] of [[-0.2, -0.3], [0.2, -0.3], [0.3, -0.2], [0.3, 0.2], [0.2, 0.3], [-0.2, 0.3], [-0.3, 0.2], [-0.3, -0.2]] as const) {
+			small.push(rot(x, y));
+		}
+		const plain = buildStencil(boardOutline, [small], base);
+		expect(islandsCount(plain.apertures)).toBe(1);
+		expect(pathArea(plain.apertures[0])).toBeLessThan(1);
+		const model = buildStencil(boardOutline, [small], { ...base, padScales: { [plain.padIds[0]]: { axis: 'x', delta: -0.05 } } });
+		expect(islandsCount(model.apertures)).toBe(1);
+		// 面积略缩但还在
+		expect(pathArea(model.apertures[0])).toBeLessThan(pathArea(plain.apertures[0]));
+		expect(pathArea(model.apertures[0])).toBeGreaterThan(0.05);
+	});
 
-		// 批量：一次改多个，同一个孔重复给也只留一条
-		const many = setPadEdits(edits, pads, [0, 1, 2, 2], 0);
-		expect(many).toHaveLength(3);
-		expect(applyPadEdits(data.paste.top, many).off).toBe(3);
-		expect(setPadEdits(many, pads, [0, 1, 2], 1)).toEqual([]);
-		// 锚点落空的改动不生效
-		expect(applyPadEdits(data.paste.top, [{ x: 10 ** 9, y: 0, scale: 0 }]).off).toBe(0);
+	it('drops an aperture shrunk away by a per-pad scale', () => {
+		const plain = buildStencil(boardOutline, pads, base);
+		const model = buildStencil(boardOutline, pads, { ...base, padScales: { [plain.padIds[2]]: { axis: 'all', delta: -1.5 } } });
+		expect(islandsCount(model.apertures)).toBe(2);
+	});
+
+	it('keeps pad ids stable across parameter changes', () => {
+		const a = buildStencil(boardOutline, pads, base);
+		const b = buildStencil(boardOutline, pads, { ...base, side: 'top' as const, frameMode: 'full' as const, frameWidth: 8, compensation: 0.05, padScales: { [a.padIds[1]]: { axis: 'x', delta: 0.05 } } });
+		expect(b.padIds).toEqual(a.padIds);
+	});
+
+	it('cut sheet pairs every island with a pad id', () => {
+		const plain = buildStencil(boardOutline, pads, base);
+		const sheet = cutSheet(plain);
+		expect(sheet.islands).toHaveLength(3);
+		expect(new Set(sheet.islands.map(i => i.id))).toEqual(new Set(plain.padIds));
+		expect(sheet.pads).toHaveLength(3);
 	});
 });

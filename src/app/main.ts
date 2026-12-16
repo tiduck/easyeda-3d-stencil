@@ -1,8 +1,8 @@
-import type { BoardData, Bounds, CutSheet, JigResult, Mesh, Pad, PadEdit, Paths, StencilParams, StencilResult } from '../core';
+import type { BoardData, CutSheet, JigResult, Mesh, StencilParams, StencilResult } from '../core';
 import type { LoadedBoard } from './host';
 import type { Key, Lang } from './i18n';
 import type { Marker, SceneItem } from './viewer';
-import { applyNozzle, area, autoSheetSize, bounds, buildMesh, cutSheet, DEFAULT_PARAMS, difference, findEdit, generateJig, generateStencil, loadBoard, NOZZLE_PRESETS, NOZZLE_RANGE, nozzlePreset, pickPad, setPadEdits, splitPads, to3mf, toDxf, toMm, toStl, toSvg } from '../core';
+import { applyNozzle, area, autoSheetSize, bounds, buildMesh, cutSheet, DEFAULT_PARAMS, difference, generateJig, generateStencil, loadBoard, NOZZLE_PRESETS, NOZZLE_RANGE, nozzlePreset, to3mf, toDxf, toStl, toSvg } from '../core';
 import { demoGerbers } from '../core/demo';
 import { DOCK_MAX } from '../window';
 import { dockWindow, hostLanguage, inEda, readBoardThickness, readFiles, readFromEda, saveFile } from './host';
@@ -11,9 +11,6 @@ import { flipOnto, Viewer } from './viewer';
 
 const STORAGE_KEY = 'easyeda-3d-stencil.params';
 const GROUPS_KEY = 'easyeda-3d-stencil.groups';
-const PADS_KEY = 'easyeda-3d-stencil.pads';
-// 手动改孔的记录按板子存，留最近这么多块
-const PADS_BOARDS = 30;
 // PLA 密度（g/mm³），估用料
 const PLA_DENSITY = 1.24e-3;
 const PAD_HEIGHT = 0.035;
@@ -27,6 +24,8 @@ const COLORS = {
 	narrow: '#ff5d5d',
 	web: '#ffb020',
 	strip: '#3ecf8e',
+	excluded: '#8a94a6',
+	scaled: '#e58f2e',
 };
 
 type ViewMode = 'print' | 'cut' | 'assembled';
@@ -48,13 +47,10 @@ let autoThickness: number | undefined;
 let pending = 0;
 // 点了「自定义」还没输数值时也要显示输入框
 let customNozzle = false;
+// 图里点开孔执行的动作：排除，或加入单独缩放列表
+let pickAction: 'exclude' | 'scale' = 'exclude';
 // 问题列表每类点到第几处了
 const focusIndex = new Map<string, number>();
-// 当前板子当前这面的焊盘（Gerber 原坐标），和手动改孔的记录
-let pads: { key: string; list: Pad[] } | undefined;
-let padEdits: PadEdit[] = [];
-// 开孔图里选中的焊盘（currentPads 的下标）
-let selected = new Set<number>();
 
 function loadParams(): StencilParams {
 	try {
@@ -80,75 +76,6 @@ function saveParams(): void {
 	catch {
 		// 隐私模式之类的存不了就算了
 	}
-}
-
-function padsKey(): string {
-	return board ? `${board.name}|${params.side}` : '';
-}
-
-function currentPads(): Pad[] {
-	const key = padsKey();
-	if (!board) {
-		return [];
-	}
-	if (pads?.key !== key) {
-		pads = { key, list: splitPads(board.data.paste[params.side]) };
-	}
-	return pads.list;
-}
-
-function readAllEdits(): Record<string, PadEdit[]> {
-	try {
-		const saved = JSON.parse(localStorage.getItem(PADS_KEY) ?? '{}') as Record<string, unknown>;
-		const out: Record<string, PadEdit[]> = {};
-		for (const [key, list] of Object.entries(saved)) {
-			if (Array.isArray(list)) {
-				out[key] = list.filter((e): e is PadEdit => [e?.x, e?.y, e?.scale].every(v => typeof v === 'number' && Number.isFinite(v)));
-			}
-		}
-		return out;
-	}
-	catch {
-		return {};
-	}
-}
-
-function loadEdits(): void {
-	padEdits = board ? readAllEdits()[padsKey()] ?? [] : [];
-	selected = new Set();
-}
-
-function saveEdits(): void {
-	if (!board) {
-		return;
-	}
-	const all = readAllEdits();
-	const key = padsKey();
-	delete all[key];
-	if (padEdits.length) {
-		all[key] = padEdits;
-	}
-	// 后写的排在后面，超了就丢最早的
-	const entries = Object.entries(all).slice(-PADS_BOARDS);
-	try {
-		localStorage.setItem(PADS_KEY, JSON.stringify(Object.fromEntries(entries)));
-	}
-	catch {
-		// 存不了就只在这次打开里有效
-	}
-}
-
-function editPads(indices: Iterable<number>, scale: number): void {
-	padEdits = setPadEdits(padEdits, currentPads(), indices, scale);
-	saveEdits();
-	schedule(true);
-}
-
-function resetEdits(): void {
-	padEdits = [];
-	selected = new Set();
-	saveEdits();
-	schedule(true);
 }
 
 function fmt(value: number, digits = 2): string {
@@ -229,7 +156,11 @@ function syncControls(): void {
 		button.classList.toggle('on', button.dataset.value === viewMode);
 	}
 	$('#view-issues').hidden = viewMode === 'cut' || params.method === 'jig';
-	$('#view-cut').textContent = t(params.method === 'laser' ? 'view.cut' : 'view.pads');
+	renderExcludeList();
+	renderScaleList();
+	const pick = $('#pick-mode');
+	pick.textContent = t(pickAction === 'scale' ? 'pick.scale' : 'pick.exclude');
+	pick.classList.toggle('on', pickAction === 'scale');
 }
 
 function bindControls(): void {
@@ -307,6 +238,30 @@ function bindControls(): void {
 		params = applyNozzle(params, params.nozzle);
 		changed();
 	});
+	$('#exclude-list').addEventListener('click', (e) => {
+		const id = (e.target as HTMLElement).closest('button')?.dataset.id;
+		if (id) {
+			toggleExcluded(id);
+		}
+	});
+	$('#exclude-clear').addEventListener('click', () => {
+		if (params.excluded.length) {
+			params = { ...params, excluded: [] };
+			changed();
+		}
+	});
+	$('#scale-list').addEventListener('click', (e) => {
+		const id = (e.target as HTMLElement).closest('button')?.dataset.id;
+		if (id) {
+			toggleScaled(id);
+		}
+	});
+	$('#scale-clear').addEventListener('click', () => {
+		if (Object.keys(params.padScales).length) {
+			params = { ...params, padScales: {} };
+			changed();
+		}
+	});
 }
 
 function scaleOf(el: HTMLElement): number {
@@ -323,15 +278,11 @@ function loadGroups(): Record<string, boolean> {
 }
 
 function setParam(key: keyof StencilParams, value: unknown): void {
-	const side = params.side;
 	params = normalize({ ...params, [key]: value });
-	if (params.side !== side) {
-		loadEdits();
-	}
 	changed();
 }
 
-// 激光切的是平片，没有围框可选；钢网架没有开孔图
+// 激光切的是平片，没有围框可选；打印模式没有切割图
 function normalize(next: StencilParams): StencilParams {
 	if (next.method === 'laser' && (next.frameMode === 'full' || next.frameMode === 'corners')) {
 		next = { ...next, frameMode: 'none' };
@@ -342,9 +293,35 @@ function normalize(next: StencilParams): StencilParams {
 	if (next.method === 'laser' && viewMode === 'print') {
 		viewMode = 'cut';
 	}
-	if (next.method === 'jig' && viewMode === 'cut') {
+	if (next.method !== 'laser' && viewMode === 'cut') {
 		viewMode = 'print';
 	}
+	// 旧数据里可能存了坏值，筛一遍
+	if (!Array.isArray(next.excluded)) {
+		next = { ...next, excluded: [] };
+	}
+	next = { ...next, excluded: next.excluded.filter(id => typeof id === 'string') };
+	const scales: Record<string, { axis: 'all' | 'x' | 'y'; delta: number }> = {};
+	const rawScales = typeof next.padScales === 'object' && next.padScales !== null ? next.padScales as Record<string, unknown> : {};
+	for (const [id, entry] of Object.entries(rawScales)) {
+		// 更早的版本存的是纯数字，当作四边
+		if (typeof entry === 'number') {
+			if (Number.isFinite(entry) && entry !== 0 && Math.abs(entry) < 2) {
+				scales[id] = { axis: 'all', delta: entry };
+			}
+			continue;
+		}
+		const e = entry as { axis?: unknown; delta?: unknown };
+		if (!e || typeof e !== 'object') {
+			continue;
+		}
+		const axis = e.axis === 'x' || e.axis === 'y' ? e.axis : 'all';
+		const delta = typeof e.delta === 'number' && Number.isFinite(e.delta) ? e.delta : 0;
+		if (delta !== 0 && Math.abs(delta) < 2) {
+			scales[id] = { axis, delta };
+		}
+	}
+	next = { ...next, padScales: scales };
 	return next;
 }
 
@@ -352,6 +329,119 @@ function changed(): void {
 	saveParams();
 	syncControls();
 	schedule(true);
+}
+
+// 点图或点列表，切换一个焊盘的排除态
+function toggleExcluded(id: string): void {
+	const set = new Set(params.excluded);
+	if (!set.delete(id)) {
+		set.add(id);
+	}
+	params = { ...params, excluded: Array.from(set) };
+	changed();
+}
+
+// 排除列表就是坐标标签，不依赖计算结果，参数一变就刷新
+function renderExcludeList(): void {
+	const list = $('#exclude-list');
+	list.textContent = '';
+	for (const id of params.excluded) {
+		const [x, y] = id.split('_').map(Number);
+		const li = document.createElement('li');
+		const label = document.createElement('span');
+		label.textContent = t('exclude.pad', Number.isFinite(x) ? fmt(x / 1000) : '?', Number.isFinite(y) ? fmt(y / 1000) : '?');
+		const remove = document.createElement('button');
+		remove.type = 'button';
+		remove.className = 'ghost';
+		remove.textContent = '×';
+		remove.dataset.id = id;
+		li.append(label, remove);
+		list.append(li);
+	}
+	$('#exclude-clear').hidden = !params.excluded.length;
+}
+
+// 点图切换一个焊盘的单独缩放；新加的默认四边缩小 0.05mm
+function toggleScaled(id: string): void {
+	const scales = { ...params.padScales };
+	if (scales[id] !== undefined) {
+		delete scales[id];
+	}
+	else {
+		scales[id] = { axis: 'all', delta: -0.05 };
+	}
+	params = { ...params, padScales: scales };
+	changed();
+}
+
+// 单独缩放列表：一行一个孔，方向四边/X/Y + mm 值可改
+function renderScaleList(): void {
+	const list = $('#scale-list');
+	// 正在输 mm 值的那行不动，免得打字被打断；点按钮留下的焦点不算
+	const active = document.activeElement;
+	if (active instanceof HTMLInputElement && list.contains(active)) {
+		return;
+	}
+	list.textContent = '';
+	for (const [id, entry] of Object.entries(params.padScales)) {
+		const [x, y] = id.split('_').map(Number);
+		const li = document.createElement('li');
+		const label = document.createElement('span');
+		label.textContent = t('exclude.pad', Number.isFinite(x) ? fmt(x / 1000) : '?', Number.isFinite(y) ? fmt(y / 1000) : '?');
+		const seg = document.createElement('div');
+		seg.className = 'segmented';
+		seg.title = t('scale.axis.tip');
+		const setAxis = (axis: 'all' | 'x' | 'y'): void => {
+			params = { ...params, padScales: { ...params.padScales, [id]: { axis, delta: entry.delta } } };
+			saveParams();
+			schedule(true);
+		};
+		for (const axis of ['all', 'x', 'y'] as const) {
+			const button = document.createElement('button');
+			button.type = 'button';
+			button.dataset.axis = axis;
+			button.textContent = t(axis === 'all' ? 'axis.all' : axis === 'x' ? 'axis.x' : 'axis.y');
+			button.classList.toggle('on', entry.axis === axis);
+			button.addEventListener('click', () => {
+				if (params.padScales[id]?.axis !== axis) {
+					setAxis(axis);
+					for (const b of Array.from(seg.querySelectorAll('button'))) {
+						b.classList.toggle('on', b.dataset.axis === axis);
+					}
+				}
+			});
+			seg.append(button);
+		}
+		const num = document.createElement('span');
+		num.className = 'num';
+		const input = document.createElement('input');
+		input.type = 'number';
+		input.step = '0.01';
+		input.min = '-1';
+		input.max = '1';
+		input.value = String(entry.delta);
+		input.addEventListener('input', () => {
+			const value = Number(input.value);
+			// 输入过程只存值重算，不重建列表，焦点不丢
+			if (input.value !== '' && Number.isFinite(value)) {
+				params = { ...params, padScales: { ...params.padScales, [id]: { axis: params.padScales[id]?.axis ?? 'all', delta: value } } };
+				saveParams();
+				schedule(true);
+			}
+		});
+		input.addEventListener('blur', renderScaleList);
+		const unit = document.createElement('i');
+		unit.textContent = 'mm';
+		num.append(input, unit);
+		const remove = document.createElement('button');
+		remove.type = 'button';
+		remove.className = 'ghost';
+		remove.textContent = '×';
+		remove.dataset.id = id;
+		li.append(label, seg, num, remove);
+		list.append(li);
+	}
+	$('#scale-clear').hidden = !Object.keys(params.padScales).length;
 }
 
 function schedule(keepCamera: boolean): void {
@@ -372,7 +462,7 @@ function schedule(keepCamera: boolean): void {
 				jig = generateJig(board!.data, params);
 			}
 			else {
-				result = generateStencil(board!.data, params, padEdits);
+				result = generateStencil(board!.data, params);
 			}
 		}
 		catch (error) {
@@ -420,7 +510,7 @@ function renderScene(keepCamera: boolean): void {
 
 	if (assembled) {
 		// 板子和焊盘只跟外形、开孔有关，改别的参数不用重建
-		const key = JSON.stringify([params.side, params.boardThickness, params.compensation, params.keepWebs, params.mergeRows, params.stripPaste, params.nozzle, board?.name, model.apertures.length, padEdits]);
+		const key = JSON.stringify([params.side, params.boardThickness, params.compensation, params.keepWebs, params.mergeRows, params.stripPaste, params.nozzle, board?.name, model.apertures.length, params.excluded.length, params.padScales]);
 		if (preview?.key !== key) {
 			preview = {
 				key,
@@ -440,6 +530,19 @@ function renderScene(keepCamera: boolean): void {
 		...analysis.issues.map(issue => ({ position: place(issue), color: issue.kind === 'narrowAperture' ? COLORS.narrow : COLORS.web })),
 		...(params.mergeRows ? model.strips.map(strip => ({ position: place(strip), color: COLORS.strip })) : []),
 	];
+	// 被排除的焊盘标个灰点，单独缩放的标橙点（焊盘中心是 µm，视图里用 mm）
+	const excluded = new Set(params.excluded);
+	model.padIds.forEach((id, i) => {
+		if (excluded.has(id)) {
+			markers.push({ position: place({ x: model.padCenters[i].x / 1000, y: model.padCenters[i].y / 1000 }), color: COLORS.excluded });
+		}
+	});
+	for (const id of Object.keys(params.padScales)) {
+		const i = model.padIds.indexOf(id);
+		if (i >= 0) {
+			markers.push({ position: place({ x: model.padCenters[i].x / 1000, y: model.padCenters[i].y / 1000 }), color: COLORS.scaled });
+		}
+	}
 	viewer.showGrid = !assembled;
 	viewer.setScene(items, markers, keepCamera);
 }
@@ -458,134 +561,27 @@ function renderCut(): void {
 		cutHome = home;
 		cutBox = { ...home };
 	}
-	// 片子填浅色、开孔挖空；描边不随缩放变粗，放大看细间距也清楚
-	const d = (paths: CutSheet['outline']) => cutPath(paths);
-	const line = 'fill="none" vector-effect="non-scaling-stroke" stroke-linejoin="round"';
-	// 改过的孔画出原焊盘的虚线轮廓，选中的另外一层高亮，框选时只刷那一层
-	const edited = currentPads().filter(pad => findEdit(padEdits, pad)).flatMap(pad => toCut(pad.paths));
-	$('#cut-svg').innerHTML = `<path d="${d([...sheet.outline, ...sheet.apertures])}" fill="#dfe4ea" fill-rule="evenodd"/>`
-		+ `<path d="${d(sheet.outline)}" ${line} stroke="#2f6fe0" stroke-width="1.5"/>`
-		+ `<path d="${d(sheet.apertures)}" ${line} stroke="#e5484d" stroke-width="1"/>`
-		+ `<path d="${d(edited)}" ${line} stroke="#6b7486" stroke-width="1" stroke-dasharray="4 3"/>`
-		+ `<path id="cut-selected" ${line.replace('fill="none"', 'fill="#4c9dff" fill-opacity="0.25"')} stroke="#4c9dff" stroke-width="2"/>`;
+	// 片子填浅色、开孔挖空；描边不随缩放变粗，放大看细间距也清楚。
+	// 每个开孔单独一条 path 才能点选排除；被排除的焊盘画成虚线小框，点一下就恢复
+	const excluded = new Set(params.excluded);
+	const d = (paths: CutSheet['outline']) => paths.map(path => `M${path.map(p => `${p.X} ${-p.Y}`).join('L')}Z`).join('');
+	const line = 'vector-effect="non-scaling-stroke" stroke-linejoin="round"';
+	const parts = [
+		`<path d="${d([...sheet.outline, ...sheet.apertures])}" fill="#dfe4ea" fill-rule="evenodd"/>`,
+		`<path d="${d(sheet.outline)}" fill="none" ${line} stroke="#2f6fe0" stroke-width="1.5"/>`,
+	];
+	for (const island of sheet.islands) {
+		// 单独缩放过的孔描橙色
+		const stroke = params.padScales[island.id] !== undefined ? COLORS.scaled : '#e5484d';
+		parts.push(`<path class="hit" data-id="${island.id}" d="${d(island.paths)}" fill="transparent" ${line} stroke="${stroke}" stroke-width="1"/>`);
+	}
+	for (const pad of sheet.pads) {
+		if (excluded.has(pad.id)) {
+			parts.push(`<rect class="hit ghost" data-id="${pad.id}" x="${Math.round(pad.x - 450)}" y="${Math.round(-pad.y - 450)}" width="900" height="900" fill="transparent" ${line} stroke="${COLORS.excluded}" stroke-dasharray="6 4" stroke-width="1"/>`);
+		}
+	}
+	$('#cut-svg').innerHTML = parts.join('');
 	applyCutBox();
-	renderSelection();
-}
-
-function cutPath(paths: Paths): string {
-	return paths.map(path => `M${path.map(p => `${p.X} ${-p.Y}`).join('L')}Z`).join('');
-}
-
-function renderSelection(): void {
-	const list = currentPads();
-	document.getElementById('cut-selected')?.setAttribute('d', cutPath([...selected].flatMap(i => list[i] ? toCut(list[i].paths) : [])));
-	renderPadPanel();
-}
-
-function select(next: Set<number>): void {
-	selected = next;
-	renderSelection();
-}
-
-// Gerber 原坐标 ↔ 开孔图坐标。开孔图 = 模型再左右镜像（从刷锡那面看）
-function toCut(paths: Paths): Paths {
-	const { mirrored, shift } = result!.model;
-	return paths.map(path => path.map(p => ({ X: -((mirrored ? -p.X : p.X) + shift.x), Y: p.Y + shift.y })).reverse());
-}
-
-function fromCut(x: number, y: number): { x: number; y: number } {
-	const { mirrored, shift } = result!.model;
-	const mx = -x - shift.x;
-	return { x: mirrored ? -mx : mx, y: y - shift.y };
-}
-
-function renderPadPanel(): void {
-	const panel = $('#pad-panel');
-	const list = currentPads();
-	const picked = [...selected].filter(i => list[i]);
-	panel.hidden = !picked.length || viewMode !== 'cut';
-	if (panel.hidden) {
-		return;
-	}
-	if (picked.length === 1) {
-		const box = bounds(list[picked[0]].paths)!;
-		$('#pad-title').textContent = t('pad.title', fmt(toMm(box.maxX - box.minX)), fmt(toMm(box.maxY - box.minY)));
-	}
-	else {
-		$('#pad-title').textContent = t('pad.count', picked.length);
-	}
-	const scales = picked.map(i => findEdit(padEdits, list[i])?.scale ?? 1);
-	const offCount = scales.filter(k => k <= 0).length;
-	const off = $<HTMLInputElement>('#pad-off');
-	off.checked = offCount === scales.length;
-	off.indeterminate = offCount > 0 && offCount < scales.length;
-	// 开着的孔大小都一样才显示数值，不一样就空着
-	const open = scales.filter(k => k > 0);
-	const same = open.length > 0 && open.every(k => k === open[0]);
-	for (const id of ['#pad-scale', '#pad-range']) {
-		const input = $<HTMLInputElement>(id);
-		input.disabled = !open.length;
-		if (document.activeElement !== input) {
-			input.value = same ? String(Math.round(open[0] * 100)) : id === '#pad-range' ? '100' : '';
-		}
-	}
-	$<HTMLInputElement>('#pad-scale').placeholder = same ? '' : t('pad.mixed');
-	$('#pad-reset').hidden = scales.every(k => k >= 1);
-}
-
-function bindPadPanel(): void {
-	const panel = $('#pad-panel');
-	// 面板上的操作别被当成拖动开孔图
-	for (const type of ['pointerdown', 'wheel', 'dblclick', 'contextmenu'] as const) {
-		panel.addEventListener(type, e => e.stopPropagation());
-	}
-	$('#pad-close').addEventListener('click', () => select(new Set()));
-	window.addEventListener('keydown', (e) => {
-		if (viewMode !== 'cut' || !result || (e.target as HTMLElement).closest('input, textarea')) {
-			return;
-		}
-		if (e.key === 'Escape' && selected.size) {
-			select(new Set());
-		}
-		else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
-			e.preventDefault();
-			select(new Set(currentPads().keys()));
-		}
-		else if ((e.key === 'Delete' || e.key === 'Backspace') && selected.size) {
-			e.preventDefault();
-			editPads(selected, 0);
-		}
-	});
-	$<HTMLInputElement>('#pad-off').addEventListener('change', (e) => {
-		if ((e.target as HTMLInputElement).checked) {
-			editPads(selected, 0);
-			return;
-		}
-		// 取消「不开」只恢复不开的那些，缩过的保持原样
-		const list = currentPads();
-		const value = Number($<HTMLInputElement>('#pad-scale').value) / 100;
-		editPads([...selected].filter(i => list[i] && (findEdit(padEdits, list[i])?.scale ?? 1) <= 0), value > 0 ? value : 1);
-	});
-	const onScale = (input: HTMLInputElement, live: boolean): void => {
-		const value = Number(input.value);
-		if (input.value === '' || !Number.isFinite(value)) {
-			return;
-		}
-		const clamped = Math.min(100, Math.max(30, value));
-		$<HTMLInputElement>(input.id === 'pad-range' ? '#pad-scale' : '#pad-range').value = String(clamped);
-		if (live) {
-			// 不开的孔不跟着改大小
-			const list = currentPads();
-			editPads([...selected].filter(i => list[i] && (findEdit(padEdits, list[i])?.scale ?? 1) > 0), clamped / 100);
-		}
-	};
-	const scaleInput = $<HTMLInputElement>('#pad-scale');
-	scaleInput.addEventListener('input', () => onScale(scaleInput, true));
-	scaleInput.addEventListener('blur', renderPadPanel);
-	const range = $<HTMLInputElement>('#pad-range');
-	range.addEventListener('input', () => onScale(range, false));
-	range.addEventListener('change', () => onScale(range, true));
-	$('#pad-reset').addEventListener('click', () => editPads(selected, 1));
 }
 
 function applyCutBox(): void {
@@ -606,105 +602,48 @@ function bindCutView(): void {
 		cutBox = { x: p.x - (p.x - cutBox.x) * f, y: p.y - (p.y - cutBox.y) * f, w, h: cutBox.h * f };
 		applyCutBox();
 	}, { passive: false });
-	// 左键：点选 / 框选（Ctrl、Shift 追加）；右键、中键、触屏：平移
-	const marquee = $('#marquee');
-	let drag: { mode: 'pan' | 'select'; x: number; y: number; lastX: number; lastY: number; additive: boolean; base: Set<number>; boxes?: Bounds[]; boxing: boolean } | undefined;
-	view.addEventListener('contextmenu', e => e.preventDefault());
+	let last: { x: number; y: number } | undefined;
+	let downAt: { x: number; y: number } | undefined;
 	view.addEventListener('pointerdown', (e) => {
-		const pan = e.pointerType === 'touch' || e.button === 1 || e.button === 2;
-		if (!pan && e.button !== 0) {
-			return;
-		}
-		e.preventDefault();
-		const additive = e.ctrlKey || e.metaKey || e.shiftKey;
-		drag = { mode: pan ? 'pan' : 'select', x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, additive, base: additive ? new Set(selected) : new Set(), boxing: false };
+		last = { x: e.clientX, y: e.clientY };
+		downAt = { x: e.clientX, y: e.clientY };
 		view.setPointerCapture(e.pointerId);
-		if (pan) {
-			view.classList.add('dragging');
-		}
+		view.classList.add('dragging');
 	});
 	view.addEventListener('pointermove', (e) => {
-		if (!drag) {
+		if (!last) {
 			return;
 		}
-		if (drag.mode === 'pan') {
-			const unit = 1 / svg.getScreenCTM()!.a;
-			cutBox.x -= (e.clientX - drag.lastX) * unit;
-			cutBox.y -= (e.clientY - drag.lastY) * unit;
-			drag.lastX = e.clientX;
-			drag.lastY = e.clientY;
-			applyCutBox();
-			return;
-		}
-		if (!drag.boxing && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) {
-			return;
-		}
-		if (!result) {
-			return;
-		}
-		if (!drag.boxing) {
-			drag.boxing = true;
-			// 开孔图坐标下每个焊盘的外接框，拖的时候反复用
-			drag.boxes = currentPads().map(pad => bounds(toCut(pad.paths))!);
-			marquee.hidden = false;
-		}
-		const rect = view.getBoundingClientRect();
-		const left = Math.min(drag.x, e.clientX);
-		const top = Math.min(drag.y, e.clientY);
-		Object.assign(marquee.style, { left: `${left - rect.left}px`, top: `${top - rect.top}px`, width: `${Math.abs(e.clientX - drag.x)}px`, height: `${Math.abs(e.clientY - drag.y)}px` });
-		const a = toSvg(left, top);
-		const b = toSvg(Math.max(drag.x, e.clientX), Math.max(drag.y, e.clientY));
-		// 屏幕往下是 SVG 的 +y，开孔图的 -y
-		const minX = a.x;
-		const maxX = b.x;
-		const minY = -b.y;
-		const maxY = -a.y;
-		const next = new Set(drag.base);
-		for (const [i, box] of drag.boxes!.entries()) {
-			if (box.maxX >= minX && box.minX <= maxX && box.maxY >= minY && box.minY <= maxY) {
-				next.add(i);
+		const unit = 1 / svg.getScreenCTM()!.a;
+		cutBox.x -= (e.clientX - last.x) * unit;
+		cutBox.y -= (e.clientY - last.y) * unit;
+		last = { x: e.clientX, y: e.clientY };
+		applyCutBox();
+	});
+	const end = (e: PointerEvent) => {
+		// 没怎么挪动的松手算点选：按当前点选动作排除或加入缩放
+		if (downAt && result && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) < 6) {
+			const id = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-id]')?.getAttribute('data-id');
+			if (id) {
+				if (pickAction === 'scale') {
+					toggleScaled(id);
+				}
+				else {
+					toggleExcluded(id);
+				}
 			}
 		}
-		select(next);
-	});
-	const end = (): void => {
-		drag = undefined;
-		marquee.hidden = true;
+		downAt = undefined;
+		last = undefined;
 		view.classList.remove('dragging');
 	};
-	view.addEventListener('pointerup', (e) => {
-		const state = drag;
-		end();
-		if (!state || state.mode !== 'select' || state.boxing || !result) {
-			return;
-		}
-		// 没拖动就是点击：点中的孔单选，Ctrl/Shift 时加减；点空白处清空（追加模式下不动）
-		const p = toSvg(e.clientX, e.clientY);
-		const raw = fromCut(p.x, -p.y);
-		const hit = pickPad(currentPads(), raw.x, raw.y, 6 / svg.getScreenCTM()!.a);
-		if (!state.additive) {
-			select(hit >= 0 ? new Set([hit]) : new Set());
-			return;
-		}
-		if (hit >= 0) {
-			const next = new Set(selected);
-			if (next.has(hit)) {
-				next.delete(hit);
-			}
-			else {
-				next.add(hit);
-			}
-			select(next);
-		}
+	view.addEventListener('pointerup', end);
+	view.addEventListener('pointercancel', () => {
+		downAt = undefined;
+		last = undefined;
+		view.classList.remove('dragging');
 	});
-	view.addEventListener('pointercancel', end);
-	view.addEventListener('dblclick', (e) => {
-		// 双击孔是在选孔，双击空白处才复位
-		const p = toSvg(e.clientX, e.clientY);
-		const raw = result && fromCut(p.x, -p.y);
-		if (raw && pickPad(currentPads(), raw.x, raw.y, 6 / svg.getScreenCTM()!.a) >= 0) {
-			return;
-		}
+	view.addEventListener('dblclick', () => {
 		cutBox = { ...cutHome };
 		applyCutBox();
 	});
@@ -876,7 +815,7 @@ function collectJigChecks(data: BoardData, { model }: JigResult): CheckItem[] {
 	return items;
 }
 
-function collectChecks(data: BoardData, { analysis, model, edited }: StencilResult): CheckItem[] {
+function collectChecks(data: BoardData, { analysis, model }: StencilResult): CheckItem[] {
 	const items: CheckItem[] = [];
 	const issues = (kind: string) => analysis.issues.filter(i => i.kind === kind);
 	if (!analysis.apertureCount) {
@@ -888,10 +827,6 @@ function collectChecks(data: BoardData, { analysis, model, edited }: StencilResu
 	}
 	if (params.method === 'laser') {
 		items.push({ level: 'info', text: t('check.laser', analysis.apertureCount) });
-	}
-	const { off, scaled } = edited;
-	if (off + scaled) {
-		items.push({ level: 'info', text: t('check.edited', off + scaled, off, scaled), action: { label: t('check.edited.action'), run: resetEdits } });
 	}
 	if (model.strips.length && !params.mergeRows && params.method === 'print') {
 		const pitch = Math.min(...model.strips.map(s => s.pitch));
@@ -929,13 +864,11 @@ function collectChecks(data: BoardData, { analysis, model, edited }: StencilResu
 function useBoard(loaded: LoadedBoard): void {
 	board = { name: loaded.name, data: loadBoard(loaded.sources) };
 	preview = undefined;
-	pads = undefined;
 	if (!board.data.paste[params.side].length && board.data.paste[params.side === 'top' ? 'bottom' : 'top'].length) {
 		// 这一面没东西而另一面有，直接切过去
 		params = { ...params, side: params.side === 'top' ? 'bottom' : 'top' };
 		syncControls();
 	}
-	loadEdits();
 	schedule(false);
 }
 
@@ -1003,8 +936,14 @@ async function exportAs(format: ExportFormat): Promise<void> {
 	else {
 		const mesh = jig ? jig.mesh : result!.mesh;
 		fileName = jig ? `${base}_jig.${format}` : `${base}_stencil_${fmt(params.thickness)}mm.${format}`;
-		data = format === 'stl' ? toStl(mesh, fileName) : await to3mf(mesh, fileName);
-		mime = format === 'stl' ? 'model/stl' : 'model/3mf';
+		if (format === 'stl') {
+			data = toStl(mesh, fileName);
+			mime = 'model/stl';
+		}
+		else {
+			data = await to3mf(mesh, fileName);
+			mime = 'model/3mf';
+		}
 	}
 	await saveFile(data, fileName, mime);
 	toast(t('export.done', fileName));
@@ -1034,6 +973,10 @@ function bindStage(): void {
 			(e.currentTarget as HTMLElement).classList.toggle('on', viewer.showMarkers);
 			viewer.invalidate();
 		}
+	});
+	$('#pick-mode').addEventListener('click', () => {
+		pickAction = pickAction === 'exclude' ? 'scale' : 'exclude';
+		syncControls();
 	});
 
 	const drop = $('#drop');
@@ -1069,8 +1012,54 @@ function bindStage(): void {
 		button.addEventListener('click', () => void exportAs(button.dataset.export as ExportFormat));
 	}
 	bindCutView();
-	bindPadPanel();
+	bindPick();
 	$('#lang').addEventListener('click', () => applyLang(getLang() === 'zh' ? 'en' : 'zh'));
+}
+
+// 3D 视图里点一下（没拖动）就近找焊盘，切换排除
+function bindPick(): void {
+	const canvas = $<HTMLCanvasElement>('#gl');
+	let down: { x: number; y: number } | undefined;
+	canvas.addEventListener('pointerdown', (e) => {
+		if (e.button === 0) {
+			down = { x: e.clientX, y: e.clientY };
+		}
+	});
+	canvas.addEventListener('pointerup', (e) => {
+		const start = down;
+		down = undefined;
+		if (!start || !viewer || !result || viewMode === 'cut' || Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 6) {
+			return;
+		}
+		// 反投影到钢网表面那个高度；装配姿态把钢网翻了面，x 要翻回来。
+		// pick 返回的是网格坐标（mm），焊盘中心存的是 µm，统一到 µm 再比
+		const z = viewMode === 'assembled' ? params.boardThickness + params.thickness : params.thickness;
+		const hit = viewer.pick(e.clientX, e.clientY, z);
+		if (!hit) {
+			return;
+		}
+		const x = (viewMode === 'assembled' ? -hit[0] : hit[0]) * 1000;
+		const y = hit[1] * 1000;
+		const { padIds, padCenters } = result.model;
+		// 命中半径 0.7mm，点孔附近就行，不用点得特别准
+		let best = -1;
+		let bestD = 700 ** 2;
+		for (let i = 0; i < padIds.length; i++) {
+			const d = (padCenters[i].x - x) ** 2 + (padCenters[i].y - y) ** 2;
+			if (d < bestD) {
+				bestD = d;
+				best = i;
+			}
+		}
+		if (best >= 0) {
+			if (pickAction === 'scale') {
+				toggleScaled(padIds[best]);
+			}
+			else {
+				toggleExcluded(padIds[best]);
+			}
+		}
+	});
 }
 
 function applyLang(lang: Lang): void {
